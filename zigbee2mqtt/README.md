@@ -21,3 +21,15 @@ Use **Press fan button** in Zigbee2MQTT, or publish this JSON to `zigbee2mqtt/<f
 The controller ID can be a hexadecimal string or a JSON integer from 0 to 65535. Actions include `light_toggle`, `power_toggle`, `speed_1` through `speed_5`, `reverse`, and `timer_1h`, `timer_4h`, or `timer_8h`.
 
 The control sends a momentary command and provides no fan state. In Home Assistant, an MQTT button or script can publish the same payload.
+
+## Save controller IDs
+
+Flash firmware with registry support and install the matching converter. Use **Add controller**, **Remove controller**, and **Saved controllers** in Zigbee2MQTT, or send these MQTT requests. Replace `<friendly_name>` with your bridge's friendly name.
+
+| Topic | Payload |
+|---|---|
+| `zigbee2mqtt/<friendly_name>/set` | `{"add_controller":"0x5B2E"}` |
+| `zigbee2mqtt/<friendly_name>/set` | `{"remove_controller":"0x5B2E"}` |
+| `zigbee2mqtt/<friendly_name>/get` | `{"controller_ids":""}` |
+
+The bridge stores up to 16 IDs in its flash and starts with an empty list. Adding a saved ID or removing an absent ID leaves the list as it was. Zigbee2MQTT reads the list after each update and publishes it on the device's MQTT state topic as `controller_ids`, for example `["0x5B2E","0x8473"]`. You can still send `press_button` to any valid controller ID.

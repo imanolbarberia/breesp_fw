@@ -1,6 +1,7 @@
 #include "zigbee_fan.h"
 
 #include <stdatomic.h>
+#include <string.h>
 
 #include "driver/gpio.h"
 #include "esp_log.h"
@@ -10,11 +11,18 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include "freertos/timers.h"
+#include "nvs.h"
 
 enum {
     FAN_ENDPOINT = 1,
     FAN_CLUSTER_ID = 0xFC00,
     PRESS_BUTTON_COMMAND_ID = 0x00,
+    ADD_CONTROLLER_COMMAND_ID = 0x01,
+    REMOVE_CONTROLLER_COMMAND_ID = 0x02,
+    CONTROLLER_IDS_ATTR_ID = 0x0000,
+    CONTROLLER_LIMIT = 16,
+    REGISTRY_VERSION = 1,
+    CONTROLLER_IDS_PAYLOAD_SIZE = 1 + 2 * CONTROLLER_LIMIT,
     STATUS_LED = GPIO_NUM_15,
     STATUS_LED_TICK_MS = 50,
     STATUS_LED_PULSE_MS = 100,
@@ -27,19 +35,30 @@ typedef struct {
     fan_command_t action;
 } fan_request_t;
 
+typedef struct {
+    uint8_t version;
+    uint8_t count;
+    uint16_t ids[CONTROLLER_LIMIT];
+} controller_registry_t;
+
 static const char *const TAG = "zigbee_fan";
+static const char *const registry_namespace = "fan_registry";
+static const char *const registry_key = "controllers";
 static QueueHandle_t requests;
 static TimerHandle_t steering_retry;
 static atomic_bool network_joined;
+static controller_registry_t controllers = {.version = REGISTRY_VERSION};
 
 
 /**
  * PRIVATE functions
  */
 
-
 static void rf_worker(void *arg);
 static ezb_zcl_status_t queue_button_press(uint16_t controller_id, uint8_t action);
+static esp_err_t load_controllers(void);
+static void encode_controller_ids(uint8_t value[1 + CONTROLLER_IDS_PAYLOAD_SIZE]);
+static ezb_zcl_status_t change_controller(uint16_t controller_id, bool add);
 static ezb_zcl_status_t handle_fan_command(const ezb_zcl_cmd_hdr_t *header,
                                           const uint8_t *payload, uint16_t length);
 static uint8_t discover_commands(bool receiving, uint8_t **commands);
@@ -48,6 +67,7 @@ static void register_endpoint(void);
 static void start_steering(void *arg);
 static void retry_steering(TimerHandle_t timer);
 static bool handle_stack_signal(const ezb_app_signal_t *signal);
+static void update_status_led(TimerHandle_t timer);
 static void zigbee_task(void *arg);
 
 
@@ -109,11 +129,112 @@ static ezb_zcl_status_t queue_button_press(uint16_t controller_id, uint8_t actio
 
 
 /**
- * @brief Decode a Zigbee pressButton command and queue the RF request.
+ * @brief Load the controller registry from NVS, defaulting to an empty list.
  *
- * The payload contains a little-endian 16-bit controller ID followed by an
- * action byte. Any ZCL default response reports command validation and
- * queue acceptance.
+ * @return ESP_OK on success or an error if storage or the record is invalid.
+ */
+static esp_err_t load_controllers(void)
+{
+    nvs_handle_t nvs;
+    esp_err_t result = nvs_open(registry_namespace, NVS_READONLY, &nvs);
+    if (result == ESP_ERR_NVS_NOT_FOUND) {
+        return ESP_OK;
+    }
+    if (result != ESP_OK) {
+        return result;
+    }
+
+    controller_registry_t saved;
+    size_t size = sizeof(saved);
+    result = nvs_get_blob(nvs, registry_key, &saved, &size);
+    nvs_close(nvs);
+    if (result == ESP_ERR_NVS_NOT_FOUND) {
+        return ESP_OK;
+    }
+    if (result != ESP_OK) {
+        return result;
+    }
+    if (size != sizeof(saved) || saved.version != REGISTRY_VERSION || saved.count > CONTROLLER_LIMIT) {
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    controllers = saved;
+    return ESP_OK;
+}
+
+
+/**
+ * @brief Encode the registry as a fixed-size ZCL octet string.
+ *
+ * @param[out] value Length byte, controller count, and little-endian IDs.
+ */
+static void encode_controller_ids(uint8_t value[1 + CONTROLLER_IDS_PAYLOAD_SIZE])
+{
+    memset(value, 0, 1 + CONTROLLER_IDS_PAYLOAD_SIZE);
+    value[0] = CONTROLLER_IDS_PAYLOAD_SIZE;
+    value[1] = controllers.count;
+    for (size_t i = 0; i < controllers.count; ++i) {
+        value[2 + 2 * i] = (uint8_t)controllers.ids[i];
+        value[3 + 2 * i] = (uint8_t)(controllers.ids[i] >> 8);
+    }
+}
+
+
+/**
+ * @brief Persist a registry change and refresh the readable attribute.
+ *
+ * @param[in] controller_id 16-bit identifier to add or remove.
+ * @param[in] add True to add the ID, false to remove it.
+ * @return ZCL operation status.
+ */
+static ezb_zcl_status_t change_controller(uint16_t controller_id, bool add)
+{
+    controller_registry_t next = controllers;
+    size_t index = 0;
+    while (index < next.count && next.ids[index] != controller_id) {
+        ++index;
+    }
+    bool exists = index < next.count;
+
+    if (add && !exists) {
+        if (next.count == CONTROLLER_LIMIT) {
+            return EZB_ZCL_STATUS_INSUFFICIENT_SPACE;
+        }
+        next.ids[next.count++] = controller_id;
+    } else if (!add && exists) {
+        --next.count;
+        memmove(&next.ids[index], &next.ids[index + 1], (next.count - index) * sizeof(next.ids[0]));
+        next.ids[next.count] = 0;
+    }
+
+    if (next.count != controllers.count) {
+        nvs_handle_t nvs;
+        esp_err_t result = nvs_open(registry_namespace, NVS_READWRITE, &nvs);
+        if (result == ESP_OK) {
+            result = nvs_set_blob(nvs, registry_key, &next, sizeof(next));
+            if (result == ESP_OK) {
+                result = nvs_commit(nvs);
+            }
+            nvs_close(nvs);
+        }
+        if (result != ESP_OK) {
+            ESP_LOGE(TAG, "Could not save fan controllers: %s", esp_err_to_name(result));
+            return EZB_ZCL_STATUS_FAIL;
+        }
+        controllers = next;
+    }
+
+    uint8_t value[1 + CONTROLLER_IDS_PAYLOAD_SIZE];
+    encode_controller_ids(value);
+    return ezb_zcl_set_attr_value(FAN_ENDPOINT, FAN_CLUSTER_ID, EZB_ZCL_CLUSTER_SERVER,
+                                  CONTROLLER_IDS_ATTR_ID, EZB_ZCL_STD_MANUF_CODE, value, false);
+}
+
+
+/**
+ * @brief Handle fan button and controller registry commands.
+ *
+ * All payloads start with a little-endian 16-bit controller ID. The button
+ * command also has an action byte.
  *
  * @param[in] header Received ZCL command header.
  * @param[in] payload Received command payload.
@@ -125,16 +246,20 @@ static ezb_zcl_status_t handle_fan_command(const ezb_zcl_cmd_hdr_t *header,
                                           const uint8_t *payload, uint16_t length)
 {
     ezb_zcl_status_t status;
-    if (header->cmd_id != PRESS_BUTTON_COMMAND_ID ||
+    bool is_press = header->cmd_id == PRESS_BUTTON_COMMAND_ID;
+    bool is_add = header->cmd_id == ADD_CONTROLLER_COMMAND_ID;
+    bool is_remove = header->cmd_id == REMOVE_CONTROLLER_COMMAND_ID;
+    if ((!is_press && !is_add && !is_remove) ||
         EZB_ZCL_CMD_FC_IS_TO_CLI_DIRECTION(header->fc) ||
         EZB_ZCL_CMD_FC_IS_MANUF_SPEC(header->fc)) {
         status = EZB_ZCL_STATUS_UNSUP_CMD;
-    } else if (length != 3 || payload == NULL) {
+    } else if (length != (is_press ? 3 : 2) || payload == NULL) {
         status = EZB_ZCL_STATUS_MALFORMED_CMD;
     } else {
         // ZCL serializes the uint16 controller ID least-significant byte first.
         uint16_t controller_id = (uint16_t)(payload[0] | (payload[1] << 8));
-        status = queue_button_press(controller_id, payload[2]);
+        status = is_press ? queue_button_press(controller_id, payload[2])
+                          : change_controller(controller_id, is_add);
     }
 
     if (!EZB_ZCL_CMD_FC_IS_DIS_DEFAULT_RSP(header->fc) || status != EZB_ZCL_STATUS_SUCCESS) {
@@ -170,7 +295,9 @@ static ezb_zcl_status_t handle_fan_command(const ezb_zcl_cmd_hdr_t *header,
  */
 static uint8_t discover_commands(bool receiving, uint8_t **commands)
 {
-    static uint8_t received[] = {PRESS_BUTTON_COMMAND_ID};
+    static uint8_t received[] = {
+        PRESS_BUTTON_COMMAND_ID, ADD_CONTROLLER_COMMAND_ID, REMOVE_CONTROLLER_COMMAND_ID,
+    };
     *commands = receiving ? received : NULL;
     return receiving ? sizeof(received) : 0;
 }
@@ -226,6 +353,11 @@ static void register_endpoint(void)
         basic, EZB_ZCL_ATTR_BASIC_MANUFACTURER_NAME_ID, manufacturer)));
     ESP_ERROR_CHECK(esp_zigbee_err_to_esp(ezb_zcl_basic_cluster_desc_add_attr(
         basic, EZB_ZCL_ATTR_BASIC_MODEL_IDENTIFIER_ID, model)));
+    static uint8_t controller_ids[1 + CONTROLLER_IDS_PAYLOAD_SIZE];
+    encode_controller_ids(controller_ids);
+    ESP_ERROR_CHECK(esp_zigbee_err_to_esp(ezb_zcl_custom_cluster_desc_add_attr(
+        fan, CONTROLLER_IDS_ATTR_ID, EZB_ZCL_ATTR_TYPE_OCTSTR, EZB_ZCL_ATTR_ACCESS_READ,
+        controller_ids)));
     ESP_ERROR_CHECK(esp_zigbee_err_to_esp(ezb_af_endpoint_add_cluster_desc(endpoint, basic)));
     ESP_ERROR_CHECK(esp_zigbee_err_to_esp(ezb_af_endpoint_add_cluster_desc(endpoint, fan)));
     ESP_ERROR_CHECK(esp_zigbee_err_to_esp(ezb_af_device_add_endpoint_desc(device, endpoint)));
@@ -317,6 +449,7 @@ static bool handle_stack_signal(const ezb_app_signal_t *signal)
     return true;
 }
 
+
 /**
  * @brief Pulse the active-high Super Mini status LED at the network-state cadence.
  *
@@ -380,9 +513,13 @@ static void zigbee_task(void *arg)
  * PUBLIC functions
  */
 
-
 esp_err_t zigbee_fan_start(void)
 {
+    esp_err_t result = load_controllers();
+    if (result != ESP_OK) {
+        return result;
+    }
+
     // Create a queue for button press requests
     requests = xQueueCreate(8, sizeof(fan_request_t));
     if (requests == NULL) {
