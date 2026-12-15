@@ -1,5 +1,8 @@
 #include "zigbee_fan.h"
 
+#include <stdatomic.h>
+
+#include "driver/gpio.h"
 #include "esp_log.h"
 #include "esp_zigbee.h"
 #include "ezbee/zha.h"
@@ -12,6 +15,11 @@ enum {
     FAN_ENDPOINT = 1,
     FAN_CLUSTER_ID = 0xFC00,
     PRESS_BUTTON_COMMAND_ID = 0x00,
+    STATUS_LED = GPIO_NUM_15,
+    STATUS_LED_TICK_MS = 50,
+    STATUS_LED_PULSE_MS = 100,
+    STATUS_LED_SEARCH_PERIOD_MS = 250,
+    STATUS_LED_JOINED_PERIOD_MS = 5000,
 };
 
 typedef struct {
@@ -22,6 +30,7 @@ typedef struct {
 static const char *const TAG = "zigbee_fan";
 static QueueHandle_t requests;
 static TimerHandle_t steering_retry;
+static atomic_bool network_joined;
 
 
 /**
@@ -278,8 +287,10 @@ static bool handle_stack_signal(const ezb_app_signal_t *signal)
             ESP_LOGI(TAG, "Searching for a Zigbee network open for joining");
             start_steering(NULL);
         } else if (*status == EZB_BDB_STATUS_SUCCESS) {
+            atomic_store(&network_joined, true);
             ESP_LOGI(TAG, "Restored Zigbee network");
         } else {
+            atomic_store(&network_joined, false);
             ESP_LOGW(TAG, "Zigbee startup failed: 0x%02X", *status);
         }
         break;
@@ -287,17 +298,44 @@ static bool handle_stack_signal(const ezb_app_signal_t *signal)
     case EZB_BDB_SIGNAL_STEERING: {
         const ezb_bdb_comm_status_t *status = ezb_app_signal_get_params(signal);
         if (*status == EZB_BDB_STATUS_SUCCESS) {
+            atomic_store(&network_joined, true);
             ESP_LOGI(TAG, "Joined Zigbee network on channel %u", ezb_nwk_get_current_channel());
         } else {
+            atomic_store(&network_joined, false);
             ESP_LOGW(TAG, "Network steering failed: 0x%02X, retrying", *status);
             xTimerStart(steering_retry, 0);
         }
         break;
     }
+    case EZB_ZDO_SIGNAL_LEAVE:
+    case EZB_ZDO_SIGNAL_PARENT_LOST:
+        atomic_store(&network_joined, false);
+        break;
     default:
         break;
     }
     return true;
+}
+
+/**
+ * @brief Pulse the active-high Super Mini status LED at the network-state cadence.
+ *
+ * @param[in] timer Unused FreeRTOS timer handle.
+ */
+static void update_status_led(TimerHandle_t timer)
+{
+    static bool was_joined;
+    static unsigned phase_ms;
+
+    bool joined = atomic_load(&network_joined);
+    if (joined != was_joined) {
+        phase_ms = 0;
+        was_joined = joined;
+    }
+
+    gpio_set_level(STATUS_LED, phase_ms < STATUS_LED_PULSE_MS);
+    unsigned period_ms = joined ? STATUS_LED_JOINED_PERIOD_MS : STATUS_LED_SEARCH_PERIOD_MS;
+    phase_ms = (phase_ms + STATUS_LED_TICK_MS) % period_ms;
 }
 
 
@@ -308,6 +346,13 @@ static bool handle_stack_signal(const ezb_app_signal_t *signal)
  */
 static void zigbee_task(void *arg)
 {
+    ESP_ERROR_CHECK(gpio_set_level(STATUS_LED, 0));
+    ESP_ERROR_CHECK(gpio_set_direction(STATUS_LED, GPIO_MODE_OUTPUT));
+    TimerHandle_t led_timer = xTimerCreate("zb_led", pdMS_TO_TICKS(STATUS_LED_TICK_MS),
+                                          pdTRUE, NULL, update_status_led);
+    ESP_ERROR_CHECK(led_timer ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(xTimerStart(led_timer, portMAX_DELAY) == pdPASS ? ESP_OK : ESP_FAIL);
+
     const esp_zigbee_config_t config = {
         .device_config = {
             .device_type = EZB_NWK_DEVICE_TYPE_END_DEVICE,
@@ -325,6 +370,7 @@ static void zigbee_task(void *arg)
     register_endpoint();
     ESP_ERROR_CHECK(esp_zigbee_start(false));
     esp_zigbee_launch_mainloop();
+    atomic_store(&network_joined, false);
     ESP_ERROR_CHECK_WITHOUT_ABORT(esp_zigbee_deinit());
     vTaskDelete(NULL);
 }
